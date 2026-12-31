@@ -9,3 +9,6 @@ matplotlib>=3.8,<4
 seaborn>=0.13,<1
 requests>=2.31,<3
 python-dotenv>=1,<2
+folium>=0.20,<1
+streamlit-folium>=0.25,<1
+streamlit-geolocation>=0.0.10,<1

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 from datetime import datetime
+from html import escape
 from io import StringIO
 
+import folium
 import matplotlib.pyplot as plt
 import pandas as pd
 import plotly.express as px
@@ -13,11 +15,14 @@ import seaborn as sns
 import streamlit as st
 from dotenv import load_dotenv
 from sklearn.metrics import confusion_matrix
+from streamlit_folium import st_folium
+from streamlit_geolocation import streamlit_geolocation
 
 from src.data import CONGESTION_LEVELS, ROAD_SEGMENTS, WEATHER_CONDITIONS, clean_and_engineer_data, generate_sample_data, make_prediction_row
-from src.live_data import LiveDataError, get_live_weather, get_tomtom_flow
+from src.live_data import LiveDataError, get_live_weather
+from src.live_routes import geocode_location, get_osrm_routes, get_tomtom_routes, rank_osrm_routes_with_model
 from src.models import FEATURES, export_model_bundle, feature_importance, predict_congestion, predict_labels, train_models
-from src.routing import NODE_COORDINATES, get_route_options
+from src.routing import NODE_COORDINATES
 
 st.set_page_config(page_title="Smart Traffic | Route Intelligence", page_icon="🚦", layout="wide")
 
@@ -41,9 +46,19 @@ def cached_weather(location: str):
     return get_live_weather(location)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def cached_traffic_flow(latitude: float, longitude: float):
-    return get_tomtom_flow(latitude, longitude)
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_geocode(query: str):
+    return geocode_location(query)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_osrm_routes(origin: dict, destination: dict):
+    return get_osrm_routes(origin, destination)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_tomtom_routes(origin: dict, destination: dict):
+    return get_tomtom_routes(origin, destination)
 
 
 def init_state() -> None:
@@ -233,70 +248,155 @@ def page_simulator(models: dict, model_name: str) -> None:
 
 
 def page_routes(models: dict, model_name: str) -> None:
-    st.title("Smart route analysis")
-    origin_col, destination_col = st.columns(2)
-    origin = origin_col.selectbox("Origin", list(NODE_COORDINATES), index=0)
-    destination = destination_col.selectbox("Destination", list(NODE_COORDINATES), index=3)
-    departure, weather, live_weather = prediction_inputs([origin], "route")
-    if live_weather:
-        weather = live_weather["condition"]
-    use_live_traffic = st.toggle("Use TomTom live traffic speeds", value=False, help="Requires TOMTOM_API_KEY on the server.")
-    live_speeds = {}
-    traffic_errors = []
-    if st.button("Compare routes", type="primary"):
+    st.title("Live map and route analysis")
+    st.caption("Search an address or use your device location. Submitting the form geocodes both places, analyzes route options, and highlights the recommended route.")
+    st.warning("Your searched locations or GPS coordinates are sent to the selected map/routing providers to calculate directions. Browser location access is optional and requires your permission.")
+
+    use_current_location = st.checkbox("Use my current location as the starting point")
+    current_location = streamlit_geolocation() if use_current_location else None
+    has_current_location = (
+        isinstance(current_location, dict)
+        and current_location.get("latitude") is not None
+        and current_location.get("longitude") is not None
+    )
+    if use_current_location and not has_current_location:
+        st.info("Select **Get location** below and allow location access in your browser, or enter a starting address instead.")
+
+    now = datetime.now().replace(second=0, microsecond=0)
+    with st.form("live_route_search"):
+        if has_current_location:
+            origin_query = f"{current_location['latitude']}, {current_location['longitude']}"
+            st.text_input("Starting point", value="Current device location", disabled=True)
+        else:
+            origin_query = st.text_input("Starting location", placeholder="e.g. Seattle Center, Seattle")
+        destination_query = st.text_input("Destination", placeholder="e.g. Sea-Tac Airport, Seattle")
+        col1, col2, col3 = st.columns(3)
+        departure_date = col1.date_input("Departure date", now.date())
+        departure_time = col2.time_input("Departure time", now.time())
+        weather = col3.selectbox("Weather condition", WEATHER_CONDITIONS, index=0)
+        submitted = st.form_submit_button("Analyze traffic and find best route", type="primary", width="stretch")
+
+    if submitted:
+        st.session_state.pop("live_route_search_result", None)
+        departure = datetime.combine(departure_date, departure_time)
         try:
-            preliminary = get_route_options(origin, destination, pd.Timestamp(departure), weather, models["classifiers"][model_name])
-        except ValueError as error:
-            st.error(str(error))
-            return
-        if use_live_traffic:
-            for route in preliminary:
-                for segment in route["segments"]:
-                    midpoint = NODE_COORDINATES[segment["From"]]
-                    endpoint = NODE_COORDINATES[segment["To"]]
-                    lat = (midpoint[0] + endpoint[0]) / 2
-                    lon = (midpoint[1] + endpoint[1]) / 2
+            with st.spinner("Finding locations and comparing road routes…"):
+                origin = cached_geocode(origin_query)
+                destination = cached_geocode(destination_query)
+                use_tomtom = bool(os.getenv("TOMTOM_API_KEY", "").strip())
+                if use_tomtom:
                     try:
-                        flow = cached_traffic_flow(lat, lon)
+                        routes = cached_tomtom_routes(origin, destination)
+                        traffic_live = True
                     except LiveDataError as error:
-                        traffic_errors.append(str(error))
-                        break
-                    road = next(item for item in ROAD_SEGMENTS if item["road_segment"] == segment["Segment"])
-                    live_speeds[road["route_id"]] = flow["current_speed"]
-            if traffic_errors:
-                st.warning(f"TomTom overlay unavailable; using model-based speeds. {traffic_errors[0]}")
-        routes = get_route_options(
-            origin, destination, pd.Timestamp(departure), weather,
-            models["classifiers"][model_name],
-            temperature=live_weather["temperature"] if live_weather else 18,
-            humidity=live_weather["humidity"] if live_weather else 60,
-            visibility=live_weather["visibility"] if live_weather else 10,
-            live_speeds=live_speeds,
-        )
-        recommended = routes[0]
-        st.success(f"Recommended · {' → '.join(recommended['path'])} · {recommended['congestion']} expected congestion")
-        cards = st.columns(len(routes))
-        for index, (card, route) in enumerate(zip(cards, routes)):
-            with card:
-                st.markdown(f"### {'⭐ Recommended' if index == 0 else f'Alternative {index}'}")
-                st.metric("Expected congestion", route["congestion"])
-                st.metric("Estimated travel time", f"{route['travel_minutes']:.0f} min")
-                st.metric("Distance", f"{route['distance_km']:.1f} km")
-                st.caption(f"Average confidence {route['confidence']:.0%}")
-                st.write(" → ".join(route["path"]))
+                        st.warning(f"Live TomTom traffic could not be loaded: {error} Using OpenStreetMap directions with the historical model instead.")
+                        routes = cached_osrm_routes(origin, destination)
+                        routes = rank_osrm_routes_with_model(
+                            routes, models["classifiers"][model_name], pd.Timestamp(departure), weather
+                        )
+                        traffic_live = False
+                else:
+                    routes = cached_osrm_routes(origin, destination)
+                    routes = rank_osrm_routes_with_model(
+                        routes, models["classifiers"][model_name], pd.Timestamp(departure), weather
+                    )
+                    traffic_live = False
+                st.session_state.live_route_search_result = {
+                    "origin": origin,
+                    "destination": destination,
+                    "routes": routes,
+                    "traffic_live": traffic_live,
+                    "departure": departure,
+                    "weather": weather,
+                    "model_name": model_name,
+                }
+        except LiveDataError as error:
+            st.error(str(error))
+
+    result = st.session_state.get("live_route_search_result")
+    if not result:
+        return
+
+    origin = result["origin"]
+    destination = result["destination"]
+    routes = result["routes"]
+    recommended = routes[0]
+    st.caption(f"From: {origin['display_name']}  ·  To: {destination['display_name']}")
+    if result["traffic_live"]:
+        st.success("Live TomTom traffic is enabled. Alternatives are ranked by current traffic-aware travel time.")
+    else:
+        st.info("Live traffic speeds are not configured. Routes use OpenStreetMap directions; congestion is estimated by the selected ML model, not measured current traffic. Add TOMTOM_API_KEY for traffic-aware alternatives.")
+    st.success(
+        f"Best route · {recommended['travel_minutes']:.0f} min · "
+        f"{recommended['distance_km']:.1f} km · {recommended['congestion']} congestion"
+    )
+
+    route_map = folium.Map(
+        location=[
+            (origin["latitude"] + destination["latitude"]) / 2,
+            (origin["longitude"] + destination["longitude"]) / 2,
+        ],
+        zoom_start=11,
+        control_scale=True,
+        tiles="OpenStreetMap",
+    )
+    folium.Marker(
+        [origin["latitude"], origin["longitude"]],
+        tooltip=f"Start: {escape(origin['display_name'])}",
+        icon=folium.Icon(color="green", icon="play"),
+    ).add_to(route_map)
+    folium.Marker(
+        [destination["latitude"], destination["longitude"]],
+        tooltip=f"Destination: {escape(destination['display_name'])}",
+        icon=folium.Icon(color="red", icon="flag"),
+    ).add_to(route_map)
+    route_colors = ["#168f6b", "#e7a12d", "#3676c8", "#8b5bb5"]
+    for index in range(len(routes) - 1, -1, -1):
+        route = routes[index]
+        color = COLORS.get(route["congestion"], route_colors[index % len(route_colors)])
+        label = "Recommended" if index == 0 else f"Alternative {index}"
+        folium.PolyLine(
+            route["coordinates"],
+            color=color,
+            weight=8 if index == 0 else 5,
+            opacity=0.9 if index == 0 else 0.72,
+            tooltip=(
+                f"{label} · {route['travel_minutes']:.0f} min · "
+                f"{route['distance_km']:.1f} km · {route['congestion']} congestion"
+            ),
+        ).add_to(route_map)
+    st_folium(route_map, height=560, use_container_width=True, returned_objects=[])
+    st.caption("Thicker line = recommended route. Line color indicates congestion: green low, amber medium, red high.")
+    st.caption("Map tiles © OpenStreetMap contributors. Route geometry comes from the selected routing provider.")
+
+    cards = st.columns(len(routes))
+    for index, (card, route) in enumerate(zip(cards, routes)):
+        with card:
+            st.markdown(f"### {'⭐ Best route' if index == 0 else f'Alternative {index}'}")
+            st.metric("Travel time", f"{route['travel_minutes']:.0f} min")
+            st.metric("Distance", f"{route['distance_km']:.1f} km")
+            st.metric("Congestion", route["congestion"])
+            if route.get("traffic_delay_minutes") is not None:
+                st.caption(f"Current traffic delay: {route['traffic_delay_minutes']:.0f} min")
+            elif route.get("confidence") is not None:
+                st.caption(f"Model confidence: {route['confidence']:.0%}")
+
+    if len(routes) > 1:
         slowest = max(route["travel_minutes"] for route in routes)
-        st.info(f"Estimated time saved vs. the slowest alternative: {max(0, slowest - recommended['travel_minutes']):.0f} min. Estimates are model-based, not navigation guarantees.")
-        details = pd.DataFrame([
-            {"Route": f"Route {index + 1}: {' → '.join(route['path'])}", **segment}
-            for index, route in enumerate(routes) for segment in route["segments"]
-        ])
-        st.subheader("Segment-by-segment forecast")
-        st.dataframe(details, width="stretch", hide_index=True)
-        route_fig = px.scatter(
-            pd.DataFrame({"Route": [f"Route {i + 1}" for i in range(len(routes))], "Distance (km)": [r["distance_km"] for r in routes], "Travel time (min)": [r["travel_minutes"] for r in routes], "Congestion": [r["congestion"] for r in routes]}),
-            x="Distance (km)", y="Travel time (min)", color="Congestion", color_discrete_map=COLORS, title="Route comparison", hover_data=["Route"],
-        )
-        st.plotly_chart(route_fig, width="stretch")
+        st.info(f"Estimated time saved against the slowest alternative: {max(0, slowest - recommended['travel_minutes']):.0f} min.")
+    comparison = pd.DataFrame([
+        {
+            "Route": "Recommended" if index == 0 else f"Alternative {index}",
+            "Travel time (min)": route["travel_minutes"],
+            "Distance (km)": route["distance_km"],
+            "Congestion": route["congestion"],
+            "Traffic delay (min)": route.get("traffic_delay_minutes"),
+            "Data source": route["source"],
+        }
+        for index, route in enumerate(routes)
+    ])
+    st.subheader("Route comparison")
+    st.dataframe(comparison, width="stretch", hide_index=True)
 
 
 def page_data_settings(data: pd.DataFrame) -> None:
@@ -305,8 +405,9 @@ def page_data_settings(data: pd.DataFrame) -> None:
     st.write("Use the sidebar CSV uploader to replace the in-memory data. The app expects the documented 12-column historical traffic schema.")
     st.subheader("Live API status")
     st.markdown("- **Weather:** Open-Meteo current conditions, no API key required.")
-    st.markdown(f"- **Traffic speeds:** {'TomTom key detected in environment.' if os.getenv('TOMTOM_API_KEY') else 'TomTom optional; set `TOMTOM_API_KEY` to enable live flow-speed overlay.'}")
-    st.markdown("- Historical traffic counts and the route graph are synthetic demo data.")
+    st.markdown(f"- **Route traffic:** {'TomTom current-traffic routing is enabled.' if os.getenv('TOMTOM_API_KEY') else 'Set `TOMTOM_API_KEY` to enable live traffic-aware route alternatives.'}")
+    st.markdown("- **Maps and directions:** OpenStreetMap geocoding and OSRM alternatives; the fallback congestion score is a historical ML estimate, not observed live traffic.")
+    st.markdown("- Historical traffic counts and the original demo road network are synthetic data.")
     st.subheader("Network coverage")
     st.dataframe(pd.DataFrame(ROAD_SEGMENTS), width="stretch", hide_index=True)
 
